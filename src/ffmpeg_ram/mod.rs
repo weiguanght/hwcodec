@@ -14,6 +14,8 @@ include!(concat!(env!("OUT_DIR"), "/ffmpeg_ram_ffi.rs"));
 
 pub mod decode;
 pub mod encode;
+#[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+mod ios;
 
 pub enum Priority {
     Best = 0,

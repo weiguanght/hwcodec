@@ -157,6 +157,12 @@ impl Decoder {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    pub fn available_decoders() -> Vec<CodecInfo> {
+        super::ios::available_decoders()
+    }
+
+    #[cfg(not(target_os = "ios"))]
     pub fn available_decoders() -> Vec<CodecInfo> {
         use log::debug;
 
