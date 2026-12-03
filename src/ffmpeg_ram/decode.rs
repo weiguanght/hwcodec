@@ -105,6 +105,11 @@ impl Decoder {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn decoded_frames(&self) -> &[DecodeFrame] {
+        unsafe { (&*self.frames).as_slice() }
+    }
+
     unsafe extern "C" fn callback(
         obj: *const c_void,
         width: c_int,
@@ -162,7 +167,12 @@ impl Decoder {
         super::ios::available_decoders()
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    pub fn available_decoders() -> Vec<CodecInfo> {
+        super::android::available_decoders()
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn available_decoders() -> Vec<CodecInfo> {
         use log::debug;
 

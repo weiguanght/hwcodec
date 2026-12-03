@@ -6,6 +6,9 @@ extern "C" {
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+#ifdef __ANDROID__
+#include <libavutil/time.h>
+#endif
 }
 
 #include <memory>
@@ -90,6 +93,12 @@ public:
     free_decoder();
     const AVCodec *codec = NULL;
     hwaccel_ = device_type_ != AV_HWDEVICE_TYPE_NONE;
+#ifdef __ANDROID__
+    // Without a Surface, MediaCodec returns RAM YUV frames, not GPU frames
+    // supported by av_hwframe_transfer_data. Keep its hardware identity in ctx.
+    if (is_android_mediacodec())
+      hwaccel_ = false;
+#endif
     int ret;
     if (!(codec = avcodec_find_decoder_by_name(name_.c_str()))) {
       LOG_ERROR(std::string("avcodec_find_decoder_by_name ") + name_ + " failed");
@@ -143,6 +152,11 @@ public:
       return -1;
     }
 
+#ifdef __ANDROID__
+    // MediaCodec requires the stream's SPS/PPS and dimensions before open.
+    if (is_android_mediacodec())
+      return 0;
+#endif
     if ((ret = avcodec_open2(c_, codec, NULL)) != 0) {
       LOG_ERROR(std::string("avcodec_open2 failed, ret = ") + av_err2str(ret));
       return -1;
@@ -174,6 +188,10 @@ public:
 
 private:
   int do_decode(const void *obj) {
+#ifdef __ANDROID__
+    if (is_android_mediacodec())
+      return do_decode_mediacodec(obj);
+#endif
     int ret;
     AVFrame *tmp_frame = NULL;
     bool decoded = false;
@@ -226,6 +244,89 @@ private:
     av_packet_unref(pkt_);
     return decoded ? 0 : -1;
   }
+
+#ifdef __ANDROID__
+  bool is_android_mediacodec() const {
+    return device_type_ == AV_HWDEVICE_TYPE_MEDIACODEC &&
+           name_ == "h264_mediacodec";
+  }
+
+  int do_decode_mediacodec(const void *obj) {
+    if (!avcodec_is_open(c_)) {
+      int ret = open_mediacodec(pkt_->data, pkt_->size);
+      if (ret < 0) {
+        av_packet_unref(pkt_);
+        return ret;
+      }
+    }
+    int ret = avcodec_send_packet(c_, pkt_);
+    av_packet_unref(pkt_);
+    if (ret < 0)
+      return ret;
+
+    bool decoded = false;
+    auto start = util::now();
+    // A cold decoder needs longer to return the first picture, especially when
+    // the desktop is static and no following packet will wake up the receiver.
+    const int wait_ms = c_->frame_num == 0 ? 100 : 10;
+    while (util::elapsed_ms(start) < wait_ms) {
+      ret = avcodec_receive_frame(c_, frame_);
+      if (ret == AVERROR(EAGAIN)) {
+        if (decoded)
+          break;
+        av_usleep(1000);
+        continue;
+      }
+      if (ret < 0)
+        return ret;
+
+      const int w = frame_->width;
+      const int h = frame_->height;
+      const bool nv12 = frame_->format == AV_PIX_FMT_NV12;
+      const bool planar = frame_->format == AV_PIX_FMT_YUV420P;
+      if (w <= 0 || h <= 0 || (w & 1) || (h & 1) ||
+          (!nv12 && !planar) || !frame_->data[0] || !frame_->data[1] ||
+          frame_->linesize[0] < w ||
+          frame_->linesize[1] < (nv12 ? w : w / 2) ||
+          (planar && (!frame_->data[2] || frame_->linesize[2] < w / 2))) {
+        av_frame_unref(frame_);
+        return AVERROR_INVALIDDATA;
+      }
+      callback_(obj, w, h, (AVPixelFormat)frame_->format, frame_->linesize,
+                frame_->data, frame_->flags & AV_FRAME_FLAG_KEY);
+      av_frame_unref(frame_);
+      decoded = true;
+    }
+    return 0;
+  }
+
+  int open_mediacodec(const uint8_t *data, int length) {
+    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_H264);
+    if (!parser)
+      return AVERROR(ENOMEM);
+    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    uint8_t *parsed = NULL;
+    int parsed_size = 0;
+    int ret = av_parser_parse2(parser, c_, &parsed, &parsed_size, data, length,
+                              AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+    c_->width = parser->width;
+    c_->height = parser->height;
+    av_parser_close(parser);
+    if (ret < 0 || c_->width <= 0 || c_->height <= 0)
+      return AVERROR_INVALIDDATA;
+    av_freep(&c_->extradata);
+    c_->extradata = (uint8_t *)av_mallocz((size_t)length + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!c_->extradata)
+      return AVERROR(ENOMEM);
+    memcpy(c_->extradata, data, length);
+    c_->extradata_size = length;
+    c_->pkt_timebase = av_make_q(1, 1000000);
+    ret = avcodec_open2(c_, c_->codec, NULL);
+    if (ret < 0)
+      LOG_TRACE(std::string("MediaCodec stream initialization failed: ") + av_err2str(ret));
+    return ret;
+  }
+#endif
 
   bool check_support() {
 #ifdef _WIN32
