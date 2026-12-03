@@ -259,12 +259,35 @@ private:
         return ret;
       }
     }
+    bool decoded = false;
+    auto send_start = util::now();
     int ret = avcodec_send_packet(c_, pkt_);
+    // EAGAIN means the input was not accepted. Drain output and retry the
+    // same packet before unref; neither dropping it nor rebuilding the decoder
+    // is safe for inter-dependent H264 pictures.
+    while (ret == AVERROR(EAGAIN) && util::elapsed_ms(send_start) < 100) {
+      int receive_ret = avcodec_receive_frame(c_, frame_);
+      if (receive_ret == AVERROR(EAGAIN)) {
+        av_usleep(1000);
+        ret = avcodec_send_packet(c_, pkt_);
+        continue;
+      }
+      if (receive_ret < 0) {
+        av_packet_unref(pkt_);
+        return receive_ret;
+      }
+      int frame_ret = deliver_mediacodec_frame(obj);
+      if (frame_ret < 0) {
+        av_packet_unref(pkt_);
+        return frame_ret;
+      }
+      decoded = true;
+      ret = avcodec_send_packet(c_, pkt_);
+    }
     av_packet_unref(pkt_);
     if (ret < 0)
       return ret;
 
-    bool decoded = false;
     auto start = util::now();
     // A cold decoder needs longer to return the first picture, especially when
     // the desktop is static and no following packet will wake up the receiver.
@@ -280,23 +303,30 @@ private:
       if (ret < 0)
         return ret;
 
-      const int w = frame_->width;
-      const int h = frame_->height;
-      const bool nv12 = frame_->format == AV_PIX_FMT_NV12;
-      const bool planar = frame_->format == AV_PIX_FMT_YUV420P;
-      if (w <= 0 || h <= 0 || (w & 1) || (h & 1) ||
-          (!nv12 && !planar) || !frame_->data[0] || !frame_->data[1] ||
-          frame_->linesize[0] < w ||
-          frame_->linesize[1] < (nv12 ? w : w / 2) ||
-          (planar && (!frame_->data[2] || frame_->linesize[2] < w / 2))) {
-        av_frame_unref(frame_);
-        return AVERROR_INVALIDDATA;
-      }
-      callback_(obj, w, h, (AVPixelFormat)frame_->format, frame_->linesize,
-                frame_->data, frame_->flags & AV_FRAME_FLAG_KEY);
-      av_frame_unref(frame_);
+      ret = deliver_mediacodec_frame(obj);
+      if (ret < 0)
+        return ret;
       decoded = true;
     }
+    return 0;
+  }
+
+  int deliver_mediacodec_frame(const void *obj) {
+    const int w = frame_->width;
+    const int h = frame_->height;
+    const bool nv12 = frame_->format == AV_PIX_FMT_NV12;
+    const bool planar = frame_->format == AV_PIX_FMT_YUV420P;
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1) ||
+        (!nv12 && !planar) || !frame_->data[0] || !frame_->data[1] ||
+        frame_->linesize[0] < w ||
+        frame_->linesize[1] < (nv12 ? w : w / 2) ||
+        (planar && (!frame_->data[2] || frame_->linesize[2] < w / 2))) {
+      av_frame_unref(frame_);
+      return AVERROR_INVALIDDATA;
+    }
+    callback_(obj, w, h, (AVPixelFormat)frame_->format, frame_->linesize,
+              frame_->data, frame_->flags & AV_FRAME_FLAG_KEY);
+    av_frame_unref(frame_);
     return 0;
   }
 
@@ -418,6 +448,11 @@ extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
     if (DataFormat::H265 == decoder->data_format_ && util_decode::has_flag_could_not_find_ref_with_poc()) {
       return HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
     } else {
+#ifdef __ANDROID__
+      if (decoder->device_type_ == AV_HWDEVICE_TYPE_MEDIACODEC &&
+          decoder->name_ == "h264_mediacodec")
+        return ret;
+#endif
       return ret == 0 ? HWCODEC_SUCCESS : HWCODEC_ERR_COMMON;
     }
   } catch (const std::exception &e) {
