@@ -11,6 +11,9 @@ extern "C" {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "common.h"
 
@@ -363,6 +366,11 @@ private:
     }
   _exit:
     av_packet_unref(pkt_);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    // A submitted VideoToolbox frame may need more input before a packet is ready.
+    if (!encoded && name_ == "h264_videotoolbox" && ret == AVERROR(EAGAIN))
+      return ret;
+#endif
     return encoded ? 0 : -1;
   }
 
