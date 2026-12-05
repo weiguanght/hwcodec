@@ -11,6 +11,9 @@ extern "C" {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "common.h"
 
@@ -231,6 +234,13 @@ public:
         hw_pixfmt_ != AV_PIX_FMT_NONE ? hw_pixfmt_ : (AVPixelFormat)pixfmt_;
     c_->sw_pix_fmt = (AVPixelFormat)pixfmt_;
     util_encode::set_av_codec_ctx(c_, name_, kbs_, gop_, fps_);
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__x86_64__)
+    // Intel VideoToolbox's low-latency rate-control extension can stall and
+    // drop accepted H.264 frames. Keep real-time encoding and no B-frames,
+    // but use its regular hardware rate control on this platform.
+    if (name_ == "h264_videotoolbox")
+      c_->flags &= ~AV_CODEC_FLAG_LOW_DELAY;
+#endif
     if (!util_encode::set_lantency_free(c_->priv_data, name_)) {
       LOG_ERROR(std::string("set_lantency_free failed, name: ") + name_);
       return false;
@@ -363,6 +373,11 @@ private:
     }
   _exit:
     av_packet_unref(pkt_);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    // A submitted VideoToolbox frame may need more input before a packet is ready.
+    if (!encoded && name_ == "h264_videotoolbox" && ret == AVERROR(EAGAIN))
+      return ret;
+#endif
     return encoded ? 0 : -1;
   }
 
