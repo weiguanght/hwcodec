@@ -15,7 +15,6 @@
 
 #define LOG_MODULE "WIN"
 #include "log.h"
-#include "query_timing.h"
 
 #define NUMVERTICES 6
 
@@ -376,34 +375,26 @@ int NativeDevice::next() {
   return index_;
 }
 
-// D3D11_QUERY_EVENT uses End only, including the legacy NV/MFX callers.
-void NativeDevice::BeginQuery() {}
+void NativeDevice::BeginQuery() { context_->Begin(query_.Get()); }
 
 void NativeDevice::EndQuery() { context_->End(query_.Get()); }
 
 bool NativeDevice::Query() {
-  GpuQueryTiming timing;
-  const auto started = std::chrono::steady_clock::now();
   BOOL bResult = FALSE;
   int attempts = 0;
   while (!bResult) {
     HRESULT hr = context_->GetData(query_.Get(), &bResult, sizeof(BOOL), 0);
-    if (FAILED(hr)) {
-      LOG_TRACE(std::string("GetData failed, hr=") + std::to_string(hr));
-      return false;
+    if (SUCCEEDED(hr)) {
+      if (bResult) {
+        break;
+      }
     }
-    if (hr == S_OK && bResult)
-      break;
     attempts++;
-    // Bound pending polling, not an individual driver call blocked in GetData.
-    if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(1))
-      break;
     if (attempts > 100)
       Sleep(1);
     if (attempts > 1000)
       break;
   }
-  timing.success = bResult == TRUE;
   return bResult == TRUE;
 }
 
