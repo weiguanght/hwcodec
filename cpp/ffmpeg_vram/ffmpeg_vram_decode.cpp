@@ -244,8 +244,7 @@ private:
       return false;
     }
     native_->EndQuery();
-    if (!native_->Query())
-      return false;
+    native_->Query();
 
 #else
     native_->BeginQuery();
