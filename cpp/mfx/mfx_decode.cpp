@@ -340,7 +340,8 @@ private:
       return false;
     }
     native_->EndQuery();
-    native_->Query();
+    if (!native_->Query())
+      return false;
 #else
     native_->BeginQuery();
 
